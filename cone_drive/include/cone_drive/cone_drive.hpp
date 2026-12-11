@@ -4,7 +4,6 @@
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
-#include <utility>
 #include <vector>
 
 namespace cone_drive
@@ -28,23 +27,54 @@ private:
   {
     ScanPoint right_edge;
     ScanPoint left_edge;
+    double cx;
+    double cy;
+    double center_angle;
+    double center_range;
+    double width;
     size_t count;
+  };
+
+  struct GateResult
+  {
+    bool found_road{false};
+    double target_angle{0.0};
+    double goal_x{0.50};
+    double goal_y{0.0};
+    double euc_gap{0.0};
+    double perp_width{0.0};
+  };
+
+  struct DriveCommand
+  {
+    double linear_x{0.0};
+    double angular_z{0.0};
+    double min_clearance{0.0};
+    bool is_pivot{false};
+  };
+
+  struct RememberedCone
+  {
+    ConeCluster cluster;
+    rclcpp::Time last_seen;
   };
 
   void scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg);
   void safetyTimerCallback();
+
   std::vector<ScanPoint> extractFrontPoints(
     const sensor_msgs::msg::LaserScan::SharedPtr msg) const;
   std::vector<ConeCluster> clusterCones(const std::vector<ScanPoint> & points) const;
   double computeFrontMinDistance(const std::vector<ScanPoint> & points) const;
-  double computeCenteringBias(
-    const std::vector<ScanPoint> & points,
-    double raw_target_angle) const;
-  double computeTargetAngle(
+  GateResult findBestRoadGate(
     const std::vector<ConeCluster> & cones,
-    double & best_perp_width,
-    double & best_euc_gap) const;
-  bool updateTrackState(size_t valid_point_count);
+    double front_min_dist) const;
+  DriveCommand selectSafeTrajectory(
+    const std::vector<ScanPoint> & points,
+    const GateResult & gate) const;
+
+  bool updateTrackState(
+    size_t valid_point_count, size_t live_strict_cone_count, bool has_true_cone_road);
   void publishCommand(double linear_x, double angular_z);
 
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
@@ -52,39 +82,82 @@ private:
   rclcpp::TimerBase::SharedPtr safety_timer_;
 
   rclcpp::Time last_scan_time_;
+  rclcpp::Time prev_scan_time_;
+  rclcpp::Time zero_cone_start_time_;
+  rclcpp::Time no_road_start_time_;
+  rclcpp::Time exit_start_time_;
   bool has_scan_{false};
   bool has_entered_track_{false};
+  bool zero_cone_timer_active_{false};
+  bool no_road_timer_active_{false};
+  bool exiting_track_{false};
   bool finished_{false};
   bool has_filtered_target_{false};
   double filtered_target_angle_{0.0};
+  std::vector<RememberedCone> remembered_cones_;
+  double last_linear_cmd_{0.0};
+  double last_angular_cmd_{0.0};
+  double target_linear_cmd_{0.0};
+  double target_angular_cmd_{0.0};
+  double current_linear_cmd_{0.0};
+  double current_angular_cmd_{0.0};
+  int pivot_dir_{0};
+  double pivot_accum_rad_{0.0};
   size_t empty_scan_count_{0};
 
-  double max_range_{0.85};
-  double cluster_dist_{0.12};
-  size_t min_cluster_points_{2};
-  double min_passable_width_{0.24};
-  double gap_threshold_{0.26};
-  double max_gap_width_{1.60};
+  // LiDAR front 180 deg & cone clustering parameters
   double fov_rad_{M_PI / 2.0};
+  double max_range_{0.90};
+  double cluster_dist_{0.08};
+  size_t min_cluster_points_{1};
+  double max_cone_width_{0.25};
+
+  // Road (50cm) vs wall cone spacing (40cm) discrimination parameters
+  double target_road_width_{0.50};
+  double road_min_width_{0.44};
+  double road_max_width_{0.65};
+  double fallback_min_width_{0.32};
+  double fallback_max_width_{0.85};
+  double min_passable_perp_{0.24};
+  double min_gate_facing_ratio_{0.42};
   double angle_penalty_{0.03};
-  double kp_angular_{1.5};
-  double cruise_speed_{0.10};
-  double front_stop_dist_{0.22};
-  double front_slow_dist_{0.40};
-  double front_check_half_angle_{0.35};
-  double turn_slowdown_gain_{0.85};
-  double min_turn_linear_ratio_{0.15};
-  double corner_clearance_rad_{0.50};
-  double centering_range_{0.55};
-  double k_center_{0.8};
-  double max_center_bias_{0.25};
-  double target_alpha_{0.45};
+  double dist_penalty_{0.90};
   double hysteresis_bonus_{0.04};
+  double corner_clearance_rad_{0.50};
+  double cone_persist_sec_{0.45};
+
+  // DWA autonomous trajectory rollout parameters
+  double cruise_speed_{0.22};
+  double max_linear_speed_{0.22};
+  double max_angular_speed_{2.50};
+  double max_angular_step_{0.65};
+  double collision_radius_{0.16};
+  double rear_body_offset_{0.08};
+  double sim_time_{0.8};
+  double sim_dt_{0.1};
+  double weight_goal_{1.6};
+  double weight_heading_{1.1};
+  double weight_clearance_{1.6};
+  double weight_speed_{0.60};
+  double weight_smooth_{0.85};
+  double weight_curve_{0.55};
+  double front_stop_dist_{0.24};
+  double front_slow_dist_{0.42};
+  double front_check_half_angle_{0.38};
+  double pivot_angular_speed_{1.60};
+  double target_alpha_{0.35};
+  double fast_target_alpha_{0.85};
+
+  // Safety & hardware direction parameters
   double scan_timeout_sec_{0.4};
+  double strict_cone_width_{0.16};
+  double finish_zero_cone_sec_{0.45};
+  double finish_no_road_sec_{0.80};
+  double exit_glide_sec_{0.0};
+  double exit_glide_speed_{0.16};
+  double exit_stop_obstacle_dist_{0.20};
   size_t min_track_points_{6};
   size_t finish_empty_frames_{8};
-  double max_linear_speed_{0.22};
-  double max_angular_speed_{2.84};
   double linear_sign_{-1.0};
   double angular_sign_{1.0};
   double lidar_yaw_offset_rad_{0.0};
