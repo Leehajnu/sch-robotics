@@ -64,8 +64,11 @@ private:
 
   std::vector<ScanPoint> extractFrontPoints(
     const sensor_msgs::msg::LaserScan::SharedPtr msg) const;
-  std::vector<ConeCluster> clusterCones(const std::vector<ScanPoint> & points) const;
+  std::vector<ConeCluster> clusterCones(
+    const std::vector<ScanPoint> & points,
+    std::vector<ScanPoint> & cone_points_out) const;
   double computeFrontMinDistance(const std::vector<ScanPoint> & points) const;
+  double computeFrontConeDistance(const std::vector<ConeCluster> & cones) const;
   GateResult findBestRoadGate(
     const std::vector<ConeCluster> & cones,
     double front_min_dist) const;
@@ -113,8 +116,8 @@ private:
   double fov_rad_{M_PI / 2.0};
   double max_range_{0.90};
   double cluster_dist_{0.08};
-  size_t min_cluster_points_{1};
-  double max_cone_width_{0.25};
+  size_t min_cluster_points_{2};
+  double max_cone_width_{0.18};
 
   // Real 50cm road measures 0.57-0.635m center-to-center; 40cm walls are 0.50-0.55m; diagonals are >=0.66m.
   double target_road_width_{0.595};
