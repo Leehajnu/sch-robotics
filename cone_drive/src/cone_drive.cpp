@@ -23,6 +23,7 @@ ConeDriver::ConeDriver()
   prev_scan_time_(this->now()),
   zero_cone_start_time_(this->now()),
   no_road_start_time_(this->now()),
+  extended_no_road_start_time_(this->now()),
   exit_start_time_(this->now())
 {
   fov_rad_ = this->declare_parameter("fov_rad", fov_rad_);
@@ -87,6 +88,9 @@ ConeDriver::ConeDriver()
     std::max(0.10, this->declare_parameter("finish_zero_cone_sec", finish_zero_cone_sec_));
   finish_no_road_sec_ =
     std::max(0.10, this->declare_parameter("finish_no_road_sec", finish_no_road_sec_));
+  finish_extended_no_road_sec_ = std::max(
+    finish_no_road_sec_,
+    this->declare_parameter("finish_extended_no_road_sec", finish_extended_no_road_sec_));
   exit_glide_sec_ =
     std::max(0.0, this->declare_parameter("exit_glide_sec", exit_glide_sec_));
   exit_glide_speed_ =
@@ -513,6 +517,25 @@ bool ConeDriver::updateTrackState(
     }
   }
 
+  // Even if narrow obstacles/walls remain ahead (live_strict_cone_count >= 2), if no true cone road
+  // exists continuously for finish_extended_no_road_sec_ (2.2s), stop before reaching the wall.
+  if (has_true_cone_road) {
+    extended_no_road_timer_active_ = false;
+  } else {
+    if (!extended_no_road_timer_active_) {
+      extended_no_road_timer_active_ = true;
+      extended_no_road_start_time_ = now;
+    }
+    if ((now - extended_no_road_start_time_).seconds() >= finish_extended_no_road_sec_) {
+      finished_ = true;
+      RCLCPP_INFO(
+        this->get_logger(),
+        "Exited cone road (no road gate for %.2fs) -> Stopping immediately.",
+        finish_extended_no_road_sec_);
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -648,36 +671,35 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
     }
   }
 
-  // Smooth differential-drive profile:
-  // 1) Straight (|goal| <= 10 deg & clear > 28cm): keep near-max linear speed (0.20..0.22 m/s).
-  // 2) Bend (|goal| > 10 deg or cone within 28cm): modulate speed down (0.09..0.15 m/s) and
-  //    turn decisively (tight ~15cm turning radius) so bends are never overshot.
+  // Fast differential-drive profile (TurtleBot3 Burger hardware max: 0.22 m/s, 2.84 rad/s):
+  // 1) Straight / gentle diagonal (|goal| <= 12.6 deg & min_cone_dist > 20cm): hold full 0.22 m/s.
+  // 2) Bend: keep brisk speed (0.12..0.20 m/s) with full 2.84 rad/s angular authority.
   const double goal_dist_sq = std::max(0.08, gx * gx + gy * gy);
-  const bool in_diagonal_band = (abs_goal <= 0.17 && min_cone_dist > 0.28);
+  const bool in_diagonal_band = (abs_goal <= 0.22 && min_cone_dist > 0.20);
 
   double auto_v_target = cruise_speed_;
   double auto_w_max = max_angular_speed_;
   if (in_diagonal_band) {
-    const double diag_ratio = abs_goal / 0.17;
-    auto_v_target = cruise_speed_ * (1.0 - 0.08 * diag_ratio);  // 0.20..0.22 m/s
-    auto_w_max = 0.40 + 0.55 * diag_ratio;                      // 0.40..0.95 rad/s (both wheels forward)
+    const double diag_ratio = abs_goal / 0.22;
+    auto_v_target = cruise_speed_ * (1.0 - 0.04 * diag_ratio);  // 0.21..0.22 m/s (full speed)
+    auto_w_max = 0.50 + 0.70 * diag_ratio;                      // 0.50..1.20 rad/s
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal * 1.4), 0.35, 0.72);
-    const double clear_v = std::clamp((min_cone_dist - 0.14) / 0.18, 0.45, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.35, 0.68);
+    const double angle_v = std::clamp(std::cos(abs_goal * 1.1), 0.55, 0.92);
+    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.65, 1.0);
+    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.55, 0.90);
     const double bend_urgency = std::max(
       std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
       std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
     auto_w_max = std::clamp(
-      1.30 + (max_angular_speed_ - 1.30) * bend_urgency, 1.30, max_angular_speed_);
+      1.60 + (max_angular_speed_ - 1.60) * bend_urgency, 1.60, max_angular_speed_);
   }
 
   const double v_candidates[] = {
     cruise_speed_,
-    cruise_speed_ * 0.85,
-    cruise_speed_ * 0.68,
-    cruise_speed_ * 0.50,
-    cruise_speed_ * 0.35
+    cruise_speed_ * 0.88,
+    cruise_speed_ * 0.76,
+    cruise_speed_ * 0.64,
+    cruise_speed_ * 0.52
   };
   constexpr int kNumW = 31;
   const bool straight_section = (abs_goal <= 0.14 && front_dist > front_slow_dist_);
@@ -687,11 +709,11 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
   DriveCommand best_cmd;
 
   for (double v : v_candidates) {
-    // On straight sections use gentle Pure-Pursuit; on bends (>10 deg) use responsive proportional
-    // turn rate (2.5 * target_angle) so the turning radius is ~15cm instead of overshooting at ~60cm.
+    // On straight sections use gentle Pure-Pursuit; on bends use responsive proportional
+    // turn rate (2.1 * target_angle) so the robot curves smoothly through the center without hugging the inner cone.
     const double w_ideal = in_diagonal_band ?
       std::clamp((2.0 * v * gy) / goal_dist_sq, -auto_w_max, auto_w_max) :
-      std::clamp(2.5 * gate.target_angle, -auto_w_max, auto_w_max);
+      std::clamp(2.1 * gate.target_angle, -auto_w_max, auto_w_max);
 
     for (int wi = 0; wi < kNumW; ++wi) {
       const double w =
@@ -790,11 +812,15 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
         std::fabs(w - w_ideal) / std::max(0.35, auto_w_max);
       const double straight_turn_penalty =
         straight_section ? (0.35 * w_ratio) : 0.0;
+      // Soft repulsion below 15.5cm body-to-cone-center so bends stay centered (~17.5cm)
+      // instead of cutting/hugging the inner corner cone.
+      const double close_cone_penalty = 6.5 * std::max(0.0, 0.155 - min_clear);
 
       const double score =
         weight_goal_ * progress -
         weight_heading_ * heading_err +
-        weight_clearance_ * capped_clear +
+        weight_clearance_ * capped_clear -
+        close_cone_penalty +
         weight_speed_ * speed_match -
         weight_smooth_ * smooth_cost -
         weight_curve_ * curve_err -
@@ -882,9 +908,9 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
         const double steer_angle = cart_mid_angle;
         const bool straddles_center = (c1.cy * c2.cy < 0.0);
 
-        // In Pass 1 (forward-road search), exclude same-side steep-angle wall gaps (>31.5 deg)
-        // so a side-wall gap 1 cone before a bend can never steal the turn from a real forward road.
-        if (!allow_steep_same_side && !straddles_center && std::fabs(steer_angle) > 0.55) {
+        // In Pass 1 (forward-road search), exclude ALL steep-angle pairs (>31.5 deg) so a
+        // side-wall gap or diagonal can never steal the turn from the real forward road.
+        if (!allow_steep_same_side && std::fabs(steer_angle) > 0.55) {
           continue;
         }
 
@@ -951,18 +977,19 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     }
   }
 
-  // Pass 2 (Real bend): no forward road remains (or front is blocked by outer bend wall).
-  // Keep strict 0.565..0.72m bounds (exact 14:21 logic) so 40cm wall gaps (0.50-0.55m)
-  // and wide diagonals (>0.72m) never leak back in.
-  if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
-    return result;
-  }
-  if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
-    return result;
+  // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
+  // wall (front < 0.62m) — NEVER pick a -58 deg side-wall gap when front is wide open (0.90m)!
+  if (front_min_dist < 0.62) {
+    if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
+      return result;
+    }
+    if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
+      return result;
+    }
   }
 
-  // Tier 2.5: Wider passable cone-pair fallback (strictly >= 55.5cm so 40cm side walls are excluded).
-  if (search_tier(fallback_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
+  // Tier 2.5: Wider passable cone-pair fallback (forward-only when front >= 0.62m).
+  if (search_tier(fallback_min_width_, fallback_max_width_, 0.16, 0.25, front_min_dist < 0.62, result)) {
     result.found_road = false;
     return result;
   }
@@ -976,10 +1003,24 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     result.goal_y = 0.50 * std::sin(result.target_angle);
     return result;
   }
-  const double right_span = cones.front().right_edge.angle - (-fov_rad_);
-  const double left_span = fov_rad_ - cones.back().left_edge.angle;
+  // Measure open angular span on left vs right using nearby cones (<0.70m) so distant
+  // background cones don't fool the bend direction.
+  double min_angle = fov_rad_;
+  double max_angle = -fov_rad_;
+  bool has_near = false;
+  for (const auto & c : cones) {
+    if (c.center_range <= 0.70) {
+      min_angle = std::min(min_angle, c.right_edge.angle);
+      max_angle = std::max(max_angle, c.left_edge.angle);
+      has_near = true;
+    }
+  }
+  const double right_span = has_near ? (min_angle - (-fov_rad_)) : (cones.front().right_edge.angle - (-fov_rad_));
+  const double left_span = has_near ? (fov_rad_ - max_angle) : (fov_rad_ - cones.back().left_edge.angle);
   bool go_left = (left_span >= right_span);
-  if (has_filtered_target_ && std::fabs(filtered_target_angle_) > 0.15) {
+  // Only lock previous turn direction if ALREADY committed to a sharp bend (>31.5 deg);
+  // never let a small +/-10 deg straight-line wiggle override the actual open bend side!
+  if (has_filtered_target_ && std::fabs(filtered_target_angle_) > 0.55) {
     go_left = (filtered_target_angle_ > 0.0);
   }
   constexpr double kMaxFallbackAngle = 1.05;  // +/-60 deg max to prevent violent +/-90 deg whips
