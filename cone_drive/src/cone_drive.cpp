@@ -273,16 +273,22 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
       remembered_cones_.begin(), remembered_cones_.end(),
       [&](const RememberedCone & rc) {
         const double age = (now - rc.last_seen).seconds();
-        return age > cone_persist_sec_ || rc.cluster.cx < -0.02 ||
-               rc.cluster.center_range > max_range_ + 0.08 ||
-               std::fabs(rc.cluster.center_angle) > fov_rad_;
+        // Keep cones down to -0.10m behind LiDAR so wheels (3cm behind) & rear body (9cm behind)
+        // still avoid the cone base even after the LiDAR itself has passed the cone.
+        return age > cone_persist_sec_ || rc.cluster.cx < -0.10 ||
+               rc.cluster.center_range > max_range_ + 0.08;
       }),
     remembered_cones_.end());
 
+  std::vector<ConeCluster> all_cones;
   std::vector<ConeCluster> cones;
+  all_cones.reserve(remembered_cones_.size());
   cones.reserve(remembered_cones_.size());
   for (const auto & rc : remembered_cones_) {
-    cones.push_back(rc.cluster);
+    all_cones.push_back(rc.cluster);
+    if (rc.cluster.cx >= -0.02 && std::fabs(rc.cluster.center_angle) <= fov_rad_) {
+      cones.push_back(rc.cluster);
+    }
   }
   std::sort(
     cones.begin(), cones.end(),
@@ -380,7 +386,7 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     has_filtered_target_ = true;
   } else {
     const double delta = std::fabs(gate.target_angle - filtered_target_angle_);
-    const double alpha = (delta >= 0.35 || front_min_dist < front_slow_dist_) ?
+    const double alpha = (front_min_dist < front_slow_dist_ || (front_min_dist < 0.50 && delta >= 0.45)) ?
       fast_target_alpha_ : target_alpha_;
     filtered_target_angle_ =
       alpha * gate.target_angle + (1.0 - alpha) * filtered_target_angle_;
@@ -393,9 +399,9 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   smoothed_gate.goal_x = goal_dist * std::cos(filtered_target_angle_);
   smoothed_gate.goal_y = goal_dist * std::sin(filtered_target_angle_);
 
-  // Autonomous DWA trajectory rollout: simulate candidate (v, w) arcs against real LiDAR points,
-  // reject any arc that comes within collision_radius_ of a cone, and pick the safest best arc.
-  DriveCommand cmd = selectSafeTrajectory(points, smoothed_gate);
+  // Autonomous DWA trajectory rollout: simulate candidate (v, w) arcs against live LiDAR points
+  // and persistent cones (including cones beside the wheels 3cm behind the LiDAR).
+  DriveCommand cmd = selectSafeTrajectory(points, all_cones, smoothed_gate);
 
   if (cmd.is_pivot) {
     if (pivot_dir_ == 0) {
@@ -421,8 +427,8 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
 
   const double desired_angular = std::clamp(cmd.angular_z, -max_angular_speed_, max_angular_speed_);
   const double step_limit =
-    (cmd.is_pivot || front_min_dist < front_slow_dist_) ?
-    (max_angular_step_ * 2.0) : max_angular_step_;
+    (cmd.is_pivot || front_min_dist < front_slow_dist_ || std::fabs(filtered_target_angle_) > 0.35) ?
+    std::max(1.60, max_angular_step_ * 2.5) : max_angular_step_;
   const double angular_cmd = std::clamp(
     desired_angular, last_angular_cmd_ - step_limit, last_angular_cmd_ + step_limit);
   last_angular_cmd_ = angular_cmd;
@@ -439,9 +445,10 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     angular_cmd * angular_sign_, -max_angular_speed_, max_angular_speed_);
   RCLCPP_INFO_THROTTLE(
     this->get_logger(), *this->get_clock(), 500,
-    "[%s] Cones=%zu, road=%.2fm (%s), clear=%.2fm, raw=%.1f/filt=%.1f deg -> v=%.2f, w=%.2f",
+    "[%s] Cones=%zu, road=%.2fm (%s), front=%.2fm, clear=%.2fm, raw=%.1f/filt=%.1f deg -> v=%.2f, w=%.2f",
     cmd.is_pivot ? "DWA_PIVOT" : "DWA_DRIVE",
     cones.size(), gate.euc_gap, gate.found_road ? "ROAD" : "FALLBACK",
+    std::isfinite(front_min_dist) ? front_min_dist : max_range_,
     cmd.min_clearance, gate.target_angle * 180.0 / M_PI,
     filtered_target_angle_ * 180.0 / M_PI, clamped_v, clamped_w);
 }
@@ -479,7 +486,8 @@ bool ConeDriver::updateTrackState(
     }
   }
 
-  if (has_true_cone_road) {
+  // Never declare "exited cone road" mid-track while >= 2 strict cones are still visible ahead.
+  if (has_true_cone_road || live_strict_cone_count >= 2) {
     no_road_timer_active_ = false;
   } else {
     if (!no_road_timer_active_) {
@@ -618,6 +626,7 @@ double ConeDriver::computeFrontMinDistance(const std::vector<ScanPoint> & points
 
 ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
   const std::vector<ScanPoint> & points,
+  const std::vector<ConeCluster> & cones,
   const GateResult & gate) const
 {
   const double gx = gate.goal_x;
@@ -633,30 +642,34 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
       min_cone_dist = pt.range;
     }
   }
+  for (const auto & c : cones) {
+    if (c.cx > -0.08 && c.center_range < min_cone_dist) {
+      min_cone_dist = c.center_range;
+    }
+  }
 
   // Smooth differential-drive profile:
-  // 1) Straight / diagonal (|goal| <= 25 deg & clear): keep near-max linear speed and gentle
-  //    wheel-speed differential (0.40..1.15 rad/s) so both wheels roll forward smoothly.
-  // 2) S-bend (|goal| > 25 deg or close cone): smoothly modulate forward speed down while
-  //    opening angular range up to max_angular_speed_ (2.50 rad/s) for a continuous flowing arc.
+  // 1) Straight (|goal| <= 10 deg & clear > 28cm): keep near-max linear speed (0.20..0.22 m/s).
+  // 2) Bend (|goal| > 10 deg or cone within 28cm): modulate speed down (0.09..0.15 m/s) and
+  //    turn decisively (tight ~15cm turning radius) so bends are never overshot.
   const double goal_dist_sq = std::max(0.08, gx * gx + gy * gy);
-  const bool in_diagonal_band = (abs_goal <= 0.44 && min_cone_dist > 0.24);
+  const bool in_diagonal_band = (abs_goal <= 0.17 && min_cone_dist > 0.28);
 
   double auto_v_target = cruise_speed_;
   double auto_w_max = max_angular_speed_;
   if (in_diagonal_band) {
-    const double diag_ratio = abs_goal / 0.44;
+    const double diag_ratio = abs_goal / 0.17;
     auto_v_target = cruise_speed_ * (1.0 - 0.08 * diag_ratio);  // 0.20..0.22 m/s
-    auto_w_max = 0.40 + 0.75 * diag_ratio;                      // 0.40..1.15 rad/s (both wheels forward)
+    auto_w_max = 0.40 + 0.55 * diag_ratio;                      // 0.40..0.95 rad/s (both wheels forward)
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal), 0.48, 1.0);
-    const double clear_v = std::clamp((min_cone_dist - 0.14) / 0.16, 0.50, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.45, 0.92);
+    const double angle_v = std::clamp(std::cos(abs_goal * 1.4), 0.35, 0.72);
+    const double clear_v = std::clamp((min_cone_dist - 0.14) / 0.18, 0.45, 1.0);
+    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.35, 0.68);
     const double bend_urgency = std::max(
-      std::clamp((abs_goal - 0.35) / 0.65, 0.0, 1.0),
-      std::clamp((0.30 - min_cone_dist) / 0.12, 0.0, 1.0));
+      std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
+      std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
     auto_w_max = std::clamp(
-      1.15 + (max_angular_speed_ - 1.15) * bend_urgency, 1.15, max_angular_speed_);
+      1.30 + (max_angular_speed_ - 1.30) * bend_urgency, 1.30, max_angular_speed_);
   }
 
   const double v_candidates[] = {
@@ -674,42 +687,73 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
   DriveCommand best_cmd;
 
   for (double v : v_candidates) {
-    // Pure-Pursuit continuous arc rate through the cone-to-cone midpoint.
-    const double w_ideal = std::clamp((2.0 * v * gy) / goal_dist_sq, -auto_w_max, auto_w_max);
+    // On straight sections use gentle Pure-Pursuit; on bends (>10 deg) use responsive proportional
+    // turn rate (2.5 * target_angle) so the turning radius is ~15cm instead of overshooting at ~60cm.
+    const double w_ideal = in_diagonal_band ?
+      std::clamp((2.0 * v * gy) / goal_dist_sq, -auto_w_max, auto_w_max) :
+      std::clamp(2.5 * gate.target_angle, -auto_w_max, auto_w_max);
 
     for (int wi = 0; wi < kNumW; ++wi) {
       const double w =
         -auto_w_max +
         (2.0 * auto_w_max * static_cast<double>(wi)) / static_cast<double>(kNumW - 1);
 
-      double x = 0.0;
-      double y = 0.0;
+      // On a real bend (|goal| > 26 deg), never drive forward while turning strongly OPPOSITE
+      // to the bend; if all same-direction forward arcs are blocked, fall back to DWA_PIVOT.
+      if (abs_goal > 0.45 && w * gate.target_angle < -0.15) {
+        continue;
+      }
+
+      // Simulate motion around the wheel axle (2.5cm behind the LiDAR at the center of the 15x15cm body).
+      double ax = -lidar_forward_offset_;
+      double ay = 0.0;
       double theta = 0.0;
       double min_clear = max_range_;
       bool collided = false;
 
+      // Exact distance from a cone center to the 15x15cm robot body rectangle centered at LiDAR (x, y).
+      auto box_dist_to_pt = [&](double x, double y, double c_th, double s_th, double px, double py) {
+        const double dx = px - x;
+        const double dy = py - y;
+        const double bx = c_th * dx + s_th * dy;
+        const double by = -s_th * dx + c_th * dy;
+        const double ex = std::max(0.0, std::fabs(bx) - robot_half_length_);
+        const double ey = std::max(0.0, std::fabs(by) - robot_half_width_);
+        return std::hypot(ex, ey);
+      };
+
       for (int step = 0; step < num_steps; ++step) {
-        x += v * std::cos(theta) * sim_dt_;
-        y += v * std::sin(theta) * sim_dt_;
+        ax += v * std::cos(theta) * sim_dt_;
+        ay += v * std::sin(theta) * sim_dt_;
         theta += w * sim_dt_;
 
-        // Check both front (LiDAR) and rear (wheel/chassis) footprint circles so
-        // the rear wheels never swing into the inner corner cone base during turns.
-        const double rx = x - rear_body_offset_ * std::cos(theta);
-        const double ry = y - rear_body_offset_ * std::sin(theta);
+        const double c_th = std::cos(theta);
+        const double s_th = std::sin(theta);
+        const double x = ax + lidar_forward_offset_ * c_th;
+        const double y = ay + lidar_forward_offset_ * s_th;
 
         for (const auto & pt : points) {
-          const double d_front = std::hypot(pt.x - x, pt.y - y);
-          const double d_rear = std::hypot(pt.x - rx, pt.y - ry);
-          const double d = std::min(d_front, d_rear);
+          const double d = box_dist_to_pt(x, y, c_th, s_th, pt.x, pt.y);
           if (d < min_clear) {
             min_clear = d;
           }
-          // Hard-reject only direct front collisions moving closer; rear clearance
-          // is optimized softly via min_clear so side cones never trap the robot in a U-turn.
-          if (d_front < collision_radius_ && d_front < pt.range - 0.005) {
+          const double d0 = box_dist_to_pt(0.0, 0.0, 1.0, 0.0, pt.x, pt.y);
+          if (d < cone_base_radius_ && d < d0 - 0.005) {
             collided = true;
             break;
+          }
+        }
+        if (!collided) {
+          for (const auto & c : cones) {
+            const double d = box_dist_to_pt(x, y, c_th, s_th, c.cx, c.cy);
+            if (d < min_clear) {
+              min_clear = d;
+            }
+            const double d0 = box_dist_to_pt(0.0, 0.0, 1.0, 0.0, c.cx, c.cy);
+            if (d < cone_base_radius_ && d < d0 - 0.005) {
+              collided = true;
+              break;
+            }
           }
         }
         if (collided) {
@@ -721,11 +765,14 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
         continue;
       }
 
-      const double end_goal_dist = std::hypot(gx - x, gy - y);
+      const double end_x = ax + lidar_forward_offset_ * std::cos(theta);
+      const double end_y = ay + lidar_forward_offset_ * std::sin(theta);
+      const double end_goal_dist = std::hypot(gx - end_x, gy - end_y);
       const double progress = init_goal_dist - end_goal_dist;
-      const double goal_bearing = std::atan2(gy - y, gx - x);
+      const double goal_bearing = std::atan2(gy - end_y, gx - end_x);
       const double heading_err = std::fabs(normalizeAngle(goal_bearing - theta));
-      const double capped_clear = std::min(min_clear, 0.24);
+      // At exact center of 50cm road, box_dist to each cone center is 0.25 - 0.075 = 0.175m.
+      const double capped_clear = std::min(min_clear, 0.175);
 
       // Smooth speed matching: near-max on diagonals, modulated on S-bends.
       const double w_ratio = std::clamp(std::fabs(w) / max_angular_speed_, 0.0, 1.0);
@@ -786,7 +833,9 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     return result;
   }
 
-  const bool front_blocked = (front_min_dist < front_slow_dist_);
+  // Only treat the front as blocked once we actually reach the outer bend wall (<0.40m),
+  // matching the 14:21 run that passed every bend without premature exits.
+  const bool front_blocked = (front_min_dist < 0.40);
 
   auto is_gate_clear = [&](size_t idx1, size_t idx2, double mx, double my, double euc_gap) {
     // Reject pair if any third cone sits inside the gate opening near its midpoint.
@@ -802,9 +851,13 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     return true;
   };
 
-  auto search_tier = [&](double min_euc, double max_euc, GateResult & out) {
+  auto search_tier = [&](
+    double min_euc, double max_euc, double min_perp, double min_facing,
+    bool allow_steep_same_side, GateResult & out)
+  {
     bool found = false;
     double best_score = -std::numeric_limits<double>::infinity();
+    const double eff_angle_penalty = (front_blocked || allow_steep_same_side) ? 0.04 : angle_penalty_;
 
     for (size_t i = 0; i < cones.size(); ++i) {
       for (size_t j = i + 1; j < cones.size(); ++j) {
@@ -827,21 +880,49 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
 
         const double cart_mid_angle = std::atan2(my, mx);
         const double steer_angle = cart_mid_angle;
+        const bool straddles_center = (c1.cy * c2.cy < 0.0);
+
+        // In Pass 1 (forward-road search), exclude same-side steep-angle wall gaps (>31.5 deg)
+        // so a side-wall gap 1 cone before a bend can never steal the turn from a real forward road.
+        if (!allow_steep_same_side && !straddles_center && std::fabs(steer_angle) > 0.55) {
+          continue;
+        }
+
+        // When front is blocked by the bend's outer wall, never pick a straight-ahead
+        // pair sitting at/behind that wall; force selection of the real bend gate.
+        if (
+          front_blocked &&
+          std::fabs(steer_angle) <= front_check_half_angle_ &&
+          mid_dist >= front_min_dist - 0.04)
+        {
+          continue;
+        }
 
         const double perp_width =
           std::fabs(-dx * std::sin(cart_mid_angle) + dy * std::cos(cart_mid_angle));
         const double facing_ratio = (euc_gap > 1e-6) ? (perp_width / euc_gap) : 0.0;
 
-        if (perp_width >= min_passable_perp_ && facing_ratio >= min_gate_facing_ratio_) {
-          // Prefer the nearest unblocked gate closest to 50cm road width.
+        if (perp_width >= min_perp && facing_ratio >= min_facing) {
+          // Prefer true road width (~58cm) over narrower wall gaps (~40-52cm) and wider diagonals (>61.5cm).
           double score =
-            euc_gap - 1.5 * std::fabs(euc_gap - target_road_width_) -
-            dist_penalty_ * mid_dist - angle_penalty_ * std::fabs(steer_angle);
+            euc_gap - 2.0 * std::fabs(euc_gap - target_road_width_) +
+            0.35 * facing_ratio +
+            (!front_blocked && straddles_center ? 0.25 : 0.0) -
+            dist_penalty_ * mid_dist - eff_angle_penalty * std::fabs(steer_angle);
           if (
             !front_blocked && has_filtered_target_ &&
             std::fabs(steer_angle - filtered_target_angle_) <= 0.35)
           {
             score += hysteresis_bonus_;
+          }
+          // Prevent violent +/-65 deg sign flips mid-turn: once committed to a sharp bend (>23 deg),
+          // strongly prefer gates in the same turn direction even when front_blocked is true.
+          if (
+            has_filtered_target_ &&
+            std::fabs(filtered_target_angle_) > 0.40 &&
+            steer_angle * filtered_target_angle_ > 0.0)
+          {
+            score += 0.25;
           }
           if (score > best_score) {
             found = true;
@@ -859,26 +940,55 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     return found;
   };
 
-  // Tier 1: True 50cm road gate (strictly excludes 40cm wall-cone spacing and >72cm far diagonals).
-  if (search_tier(road_min_width_, road_max_width_, result)) {
+  // Pass 1 (Forward road first, when not blocked): strictly prefer forward road gates and
+  // exclude steep same-side wall gaps (>31.5 deg), including slightly wider straight pairs (up to 0.72m).
+  if (!front_blocked) {
+    if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, false, result)) {
+      return result;
+    }
+    if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, false, result)) {
+      return result;
+    }
+  }
+
+  // Pass 2 (Real bend): no forward road remains (or front is blocked by outer bend wall).
+  // Keep strict 0.565..0.72m bounds (exact 14:21 logic) so 40cm wall gaps (0.50-0.55m)
+  // and wide diagonals (>0.72m) never leak back in.
+  if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
+    return result;
+  }
+  if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
     return result;
   }
 
-  // Tier 2: Wider passable cone-pair fallback if tolerances slightly shift a gate out of Tier 1.
-  if (search_tier(fallback_min_width_, fallback_max_width_, result)) {
+  // Tier 2.5: Wider passable cone-pair fallback (strictly >= 55.5cm so 40cm side walls are excluded).
+  if (search_tier(fallback_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
     result.found_road = false;
     return result;
   }
 
   // Tier 3: Corner fallback when no passable cone pair is visible yet.
+  // If front is open (!front_blocked), keep driving straight instead of snapping to a side wall.
+  result.found_road = false;
+  if (!front_blocked) {
+    result.target_angle = has_filtered_target_ ? (filtered_target_angle_ * 0.7) : 0.0;
+    result.goal_x = 0.50 * std::cos(result.target_angle);
+    result.goal_y = 0.50 * std::sin(result.target_angle);
+    return result;
+  }
   const double right_span = cones.front().right_edge.angle - (-fov_rad_);
   const double left_span = fov_rad_ - cones.back().left_edge.angle;
-  result.found_road = false;
-  if (left_span >= right_span) {
-    result.target_angle = std::min(fov_rad_, cones.back().left_edge.angle + corner_clearance_rad_);
+  bool go_left = (left_span >= right_span);
+  if (has_filtered_target_ && std::fabs(filtered_target_angle_) > 0.15) {
+    go_left = (filtered_target_angle_ > 0.0);
+  }
+  constexpr double kMaxFallbackAngle = 1.05;  // +/-60 deg max to prevent violent +/-90 deg whips
+  if (go_left) {
+    result.target_angle =
+      std::min(kMaxFallbackAngle, cones.back().left_edge.angle + corner_clearance_rad_);
   } else {
     result.target_angle =
-      std::max(-fov_rad_, cones.front().right_edge.angle - corner_clearance_rad_);
+      std::max(-kMaxFallbackAngle, cones.front().right_edge.angle - corner_clearance_rad_);
   }
   result.goal_x = 0.50 * std::cos(result.target_angle);
   result.goal_y = 0.50 * std::sin(result.target_angle);
@@ -900,5 +1010,5 @@ void ConeDriver::publishCommand(double linear_x, double angular_z)
   cmd_pub_->publish(cmd);
 }
 
-}  // namespace cone_drive
 
+}  // namespace cone_drive

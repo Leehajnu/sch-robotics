@@ -10,13 +10,14 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 
-include_directories(
-  include
-)
-
 add_executable(cone_driver
   src/main.cpp
   src/cone_drive.cpp
+)
+
+target_include_directories(cone_driver PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
 )
 
 ament_target_dependencies(cone_driver

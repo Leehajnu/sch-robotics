@@ -71,6 +71,7 @@ private:
     double front_min_dist) const;
   DriveCommand selectSafeTrajectory(
     const std::vector<ScanPoint> & points,
+    const std::vector<ConeCluster> & cones,
     const GateResult & gate) const;
 
   bool updateTrackState(
@@ -112,17 +113,17 @@ private:
   size_t min_cluster_points_{1};
   double max_cone_width_{0.25};
 
-  // Road (50cm) vs wall cone spacing (40cm) discrimination parameters
-  double target_road_width_{0.50};
-  double road_min_width_{0.44};
-  double road_max_width_{0.65};
-  double fallback_min_width_{0.32};
-  double fallback_max_width_{0.85};
+  // Real 50cm road measures 0.58-0.61m center-to-center; 40cm wall gaps measure 0.50-0.55m.
+  double target_road_width_{0.595};
+  double road_min_width_{0.565};
+  double road_max_width_{0.625};
+  double fallback_min_width_{0.555};
+  double fallback_max_width_{0.72};
   double min_passable_perp_{0.24};
-  double min_gate_facing_ratio_{0.42};
-  double angle_penalty_{0.03};
-  double dist_penalty_{0.90};
-  double hysteresis_bonus_{0.04};
+  double min_gate_facing_ratio_{0.40};
+  double angle_penalty_{0.25};
+  double dist_penalty_{0.45};
+  double hysteresis_bonus_{0.06};
   double corner_clearance_rad_{0.50};
   double cone_persist_sec_{0.45};
 
@@ -131,13 +132,17 @@ private:
   double max_linear_speed_{0.22};
   double max_angular_speed_{2.50};
   double max_angular_step_{0.65};
-  double collision_radius_{0.16};
-  double rear_body_offset_{0.08};
+  double robot_half_length_{0.075};
+  double robot_half_width_{0.075};
+  double cone_base_radius_{0.095};
+  double collision_radius_{0.17};
+  double lidar_forward_offset_{0.025};
+  double rear_body_offset_{0.075};
   double sim_time_{0.8};
   double sim_dt_{0.1};
   double weight_goal_{1.6};
   double weight_heading_{1.1};
-  double weight_clearance_{1.6};
+  double weight_clearance_{1.9};
   double weight_speed_{0.60};
   double weight_smooth_{0.85};
   double weight_curve_{0.55};
@@ -145,14 +150,14 @@ private:
   double front_slow_dist_{0.42};
   double front_check_half_angle_{0.38};
   double pivot_angular_speed_{1.60};
-  double target_alpha_{0.35};
+  double target_alpha_{0.50};
   double fast_target_alpha_{0.85};
 
   // Safety & hardware direction parameters
-  double scan_timeout_sec_{0.4};
+  double scan_timeout_sec_{0.8};
   double strict_cone_width_{0.16};
   double finish_zero_cone_sec_{0.45};
-  double finish_no_road_sec_{0.80};
+  double finish_no_road_sec_{1.10};
   double exit_glide_sec_{0.0};
   double exit_glide_speed_{0.16};
   double exit_stop_obstacle_dist_{0.20};
