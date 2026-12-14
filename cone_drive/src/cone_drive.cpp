@@ -882,9 +882,9 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
         const double steer_angle = cart_mid_angle;
         const bool straddles_center = (c1.cy * c2.cy < 0.0);
 
-        // In Pass 1 (forward-road search), exclude same-side steep-angle wall gaps (>31.5 deg)
-        // so a side-wall gap 1 cone before a bend can never steal the turn from a real forward road.
-        if (!allow_steep_same_side && !straddles_center && std::fabs(steer_angle) > 0.55) {
+        // In Pass 1 (forward-road search), exclude ALL steep-angle pairs (>31.5 deg) so a
+        // side-wall gap or diagonal can never steal the turn from the real forward road.
+        if (!allow_steep_same_side && std::fabs(steer_angle) > 0.55) {
           continue;
         }
 
@@ -951,18 +951,19 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     }
   }
 
-  // Pass 2 (Real bend): no forward road remains (or front is blocked by outer bend wall).
-  // Keep strict 0.565..0.72m bounds (exact 14:21 logic) so 40cm wall gaps (0.50-0.55m)
-  // and wide diagonals (>0.72m) never leak back in.
-  if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
-    return result;
-  }
-  if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
-    return result;
+  // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
+  // wall (front < 0.62m) — NEVER pick a -58 deg side-wall gap when front is wide open (0.90m)!
+  if (front_min_dist < 0.62) {
+    if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
+      return result;
+    }
+    if (search_tier(road_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
+      return result;
+    }
   }
 
-  // Tier 2.5: Wider passable cone-pair fallback (strictly >= 55.5cm so 40cm side walls are excluded).
-  if (search_tier(fallback_min_width_, fallback_max_width_, 0.16, 0.25, true, result)) {
+  // Tier 2.5: Wider passable cone-pair fallback (forward-only when front >= 0.62m).
+  if (search_tier(fallback_min_width_, fallback_max_width_, 0.16, 0.25, front_min_dist < 0.62, result)) {
     result.found_road = false;
     return result;
   }
@@ -976,10 +977,24 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
     result.goal_y = 0.50 * std::sin(result.target_angle);
     return result;
   }
-  const double right_span = cones.front().right_edge.angle - (-fov_rad_);
-  const double left_span = fov_rad_ - cones.back().left_edge.angle;
+  // Measure open angular span on left vs right using nearby cones (<0.70m) so distant
+  // background cones don't fool the bend direction.
+  double min_angle = fov_rad_;
+  double max_angle = -fov_rad_;
+  bool has_near = false;
+  for (const auto & c : cones) {
+    if (c.center_range <= 0.70) {
+      min_angle = std::min(min_angle, c.right_edge.angle);
+      max_angle = std::max(max_angle, c.left_edge.angle);
+      has_near = true;
+    }
+  }
+  const double right_span = has_near ? (min_angle - (-fov_rad_)) : (cones.front().right_edge.angle - (-fov_rad_));
+  const double left_span = has_near ? (fov_rad_ - max_angle) : (fov_rad_ - cones.back().left_edge.angle);
   bool go_left = (left_span >= right_span);
-  if (has_filtered_target_ && std::fabs(filtered_target_angle_) > 0.15) {
+  // Only lock previous turn direction if ALREADY committed to a sharp bend (>31.5 deg);
+  // never let a small +/-10 deg straight-line wiggle override the actual open bend side!
+  if (has_filtered_target_ && std::fabs(filtered_target_angle_) > 0.55) {
     go_left = (filtered_target_angle_ > 0.0);
   }
   constexpr double kMaxFallbackAngle = 1.05;  // +/-60 deg max to prevent violent +/-90 deg whips
