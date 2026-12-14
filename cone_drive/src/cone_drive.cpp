@@ -227,6 +227,17 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   const auto points = extractFrontPoints(msg);
   const auto observed_cones = clusterCones(points);
 
+  if (dt > 1e-4 && dt < 0.6) {
+    if (std::fabs(current_angular_cmd_) > 0.35) {
+      if (turn_accum_rad_ * current_angular_cmd_ < 0.0) {
+        turn_accum_rad_ = 0.0;
+      }
+      turn_accum_rad_ += current_angular_cmd_ * dt;
+    } else {
+      turn_accum_rad_ *= std::max(0.0, 1.0 - 2.0 * dt);
+    }
+  }
+
   // Motion-compensated short-term cone persistence (0.45s) so 1-frame thin cone dropouts
   // never break road detection or cause sudden goal jumps, with 0 lag on new S-bend cones.
   if (dt > 1e-4) {
@@ -331,10 +342,11 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     return;
   }
 
-  // Live strict cone count (width <= 16cm): ignores wide walls/boxes/air-conditioner at finish.
+  // Live strict cone count ahead of the robot (width <= 16cm, cx >= 12cm):
+  // ignores wide walls/boxes/AC AND ignores the last 2 cones once the robot passes them.
   size_t live_strict_cone_count = 0;
   for (const auto & c : observed_cones) {
-    if (c.width <= strict_cone_width_) {
+    if (c.width <= strict_cone_width_ && c.cx >= 0.12) {
       ++live_strict_cone_count;
     }
   }
@@ -490,36 +502,9 @@ bool ConeDriver::updateTrackState(
     }
   }
 
-  // Never declare "exited cone road" mid-track while >= 2 strict cones are still visible ahead.
-  if (has_true_cone_road || live_strict_cone_count >= 2) {
-    no_road_timer_active_ = false;
-  } else {
-    if (!no_road_timer_active_) {
-      no_road_timer_active_ = true;
-      no_road_start_time_ = now;
-    }
-    if ((now - no_road_start_time_).seconds() >= finish_no_road_sec_) {
-      if (exit_glide_sec_ <= 1e-3) {
-        finished_ = true;
-        RCLCPP_INFO(
-          this->get_logger(),
-          "Exited cone road (no cone road for %.2fs) -> Stopping immediately.",
-          finish_no_road_sec_);
-        return true;
-      }
-      exiting_track_ = true;
-      exit_start_time_ = now;
-      RCLCPP_INFO(
-        this->get_logger(),
-        "Cone road ended (no cone road for %.2fs) -> Gliding straight %.2fs to exit cleanly.",
-        finish_no_road_sec_, exit_glide_sec_);
-      return true;
-    }
-  }
-
-  // Even if narrow obstacles/walls remain ahead (live_strict_cone_count >= 2), if no true cone road
-  // exists continuously for finish_extended_no_road_sec_ (2.2s), stop before reaching the wall.
-  if (has_true_cone_road) {
+  // Even if narrow obstacles/walls remain ahead, if no true cone road exists continuously
+  // for finish_extended_no_road_sec_ (2.0s) while driving straight (not actively turning a bend), stop cleanly.
+  if (has_true_cone_road || std::fabs(current_angular_cmd_) > 0.35) {
     extended_no_road_timer_active_ = false;
   } else {
     if (!extended_no_road_timer_active_) {
@@ -684,9 +669,9 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
     auto_v_target = cruise_speed_ * (1.0 - 0.04 * diag_ratio);  // 0.21..0.22 m/s (full speed)
     auto_w_max = 0.50 + 0.70 * diag_ratio;                      // 0.50..1.20 rad/s
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal * 1.1), 0.55, 0.92);
-    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.65, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.55, 0.90);
+    const double angle_v = std::clamp(std::cos(abs_goal * 1.25), 0.42, 0.90);
+    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.55, 1.0);
+    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.42, 0.88);
     const double bend_urgency = std::max(
       std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
       std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
@@ -696,10 +681,10 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
 
   const double v_candidates[] = {
     cruise_speed_,
-    cruise_speed_ * 0.88,
-    cruise_speed_ * 0.76,
-    cruise_speed_ * 0.64,
-    cruise_speed_ * 0.52
+    cruise_speed_ * 0.86,
+    cruise_speed_ * 0.72,
+    cruise_speed_ * 0.56,
+    cruise_speed_ * 0.42
   };
   constexpr int kNumW = 31;
   const bool straight_section = (abs_goal <= 0.14 && front_dist > front_slow_dist_);
@@ -924,6 +909,16 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
           continue;
         }
 
+        // Never allow a 180-deg U-turn during continuous DWA_DRIVE turns:
+        // if already turned >= 100 deg (1.75 rad) in one direction, reject further sharp turns (>25 deg) in that same direction.
+        if (
+          std::fabs(turn_accum_rad_) >= 1.75 &&
+          steer_angle * turn_accum_rad_ > 0.0 &&
+          std::fabs(steer_angle) > 0.44)
+        {
+          continue;
+        }
+
         const double perp_width =
           std::fabs(-dx * std::sin(cart_mid_angle) + dy * std::cos(cart_mid_angle));
         const double facing_ratio = (euc_gap > 1e-6) ? (perp_width / euc_gap) : 0.0;
@@ -978,7 +973,7 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
   }
 
   // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
-  // wall (front < 0.62m) — NEVER pick a -58 deg side-wall gap when front is wide open (0.90m)!
+  // cone (front < 0.62m) — keep min_perp=0.16, min_facing=0.25 so oblique behind-corner pairs don't loop into U-turns.
   if (front_min_dist < 0.62) {
     if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
       return result;
@@ -1053,3 +1048,4 @@ void ConeDriver::publishCommand(double linear_x, double angular_z)
 
 
 }  // namespace cone_drive
+
