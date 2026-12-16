@@ -228,16 +228,6 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   std::vector<ScanPoint> cone_points;
   const auto observed_cones = clusterCones(points, cone_points);
 
-  if (dt > 1e-4 && dt < 0.6) {
-    if (std::fabs(current_angular_cmd_) > 0.35) {
-      if (turn_accum_rad_ * current_angular_cmd_ < 0.0) {
-        turn_accum_rad_ = 0.0;
-      }
-      turn_accum_rad_ += current_angular_cmd_ * dt;
-    } else {
-      turn_accum_rad_ *= std::max(0.0, 1.0 - 2.0 * dt);
-    }
-  }
 
   if (dt > 1e-4 && dt < 0.6) {
     if (std::fabs(current_angular_cmd_) > 0.35) {
