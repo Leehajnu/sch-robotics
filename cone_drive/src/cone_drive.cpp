@@ -23,6 +23,7 @@ ConeDriver::ConeDriver()
   prev_scan_time_(this->now()),
   zero_cone_start_time_(this->now()),
   no_road_start_time_(this->now()),
+  extended_no_road_start_time_(this->now()),
   exit_start_time_(this->now())
 {
   fov_rad_ = this->declare_parameter("fov_rad", fov_rad_);
@@ -87,6 +88,9 @@ ConeDriver::ConeDriver()
     std::max(0.10, this->declare_parameter("finish_zero_cone_sec", finish_zero_cone_sec_));
   finish_no_road_sec_ =
     std::max(0.10, this->declare_parameter("finish_no_road_sec", finish_no_road_sec_));
+  finish_extended_no_road_sec_ = std::max(
+    finish_no_road_sec_,
+    this->declare_parameter("finish_extended_no_road_sec", finish_extended_no_road_sec_));
   exit_glide_sec_ =
     std::max(0.0, this->declare_parameter("exit_glide_sec", exit_glide_sec_));
   exit_glide_speed_ =
@@ -221,7 +225,19 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   }
 
   const auto points = extractFrontPoints(msg);
-  const auto observed_cones = clusterCones(points);
+  std::vector<ScanPoint> cone_points;
+  const auto observed_cones = clusterCones(points, cone_points);
+
+  if (dt > 1e-4 && dt < 0.6) {
+    if (std::fabs(current_angular_cmd_) > 0.35) {
+      if (turn_accum_rad_ * current_angular_cmd_ < 0.0) {
+        turn_accum_rad_ = 0.0;
+      }
+      turn_accum_rad_ += current_angular_cmd_ * dt;
+    } else {
+      turn_accum_rad_ *= std::max(0.0, 1.0 - 2.0 * dt);
+    }
+  }
 
   // Motion-compensated short-term cone persistence (0.45s) so 1-frame thin cone dropouts
   // never break road detection or cause sudden goal jumps, with 0 lag on new S-bend cones.
@@ -294,7 +310,7 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     cones.begin(), cones.end(),
     [](const ConeCluster & a, const ConeCluster & b) {return a.center_angle < b.center_angle;});
 
-  const double front_min_dist = computeFrontMinDistance(points);
+  const double front_min_dist = computeFrontConeDistance(cones);
 
   // If already in exit-glide phase, ignore any non-cone obstacles ahead and glide straight
   // out of the last two cones, stopping early only if an obstacle is dangerously close (<0.20m).
@@ -327,10 +343,11 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     return;
   }
 
-  // Live strict cone count (width <= 16cm): ignores wide walls/boxes/air-conditioner at finish.
+  // Live strict cone count ahead of the robot (width <= 16cm, cx >= 12cm):
+  // ignores wide walls/boxes/AC AND ignores the last 2 cones once the robot passes them.
   size_t live_strict_cone_count = 0;
   for (const auto & c : observed_cones) {
-    if (c.width <= strict_cone_width_) {
+    if (c.width <= strict_cone_width_ && c.cx >= 0.12) {
       ++live_strict_cone_count;
     }
   }
@@ -348,7 +365,7 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
 
   const GateResult gate = cones.empty() ? GateResult{} : findBestRoadGate(cones, front_min_dist);
 
-  if (updateTrackState(points.size(), live_strict_cone_count, has_true_cone_road)) {
+  if (updateTrackState(cone_points.size(), live_strict_cone_count, has_true_cone_road)) {
     if (finished_) {
       target_linear_cmd_ = 0.0;
       target_angular_cmd_ = 0.0;
@@ -399,9 +416,9 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   smoothed_gate.goal_x = goal_dist * std::cos(filtered_target_angle_);
   smoothed_gate.goal_y = goal_dist * std::sin(filtered_target_angle_);
 
-  // Autonomous DWA trajectory rollout: simulate candidate (v, w) arcs against live LiDAR points
+  // Autonomous DWA trajectory rollout: simulate candidate (v, w) arcs against cone-only LiDAR points
   // and persistent cones (including cones beside the wheels 3cm behind the LiDAR).
-  DriveCommand cmd = selectSafeTrajectory(points, all_cones, smoothed_gate);
+  DriveCommand cmd = selectSafeTrajectory(cone_points, all_cones, smoothed_gate);
 
   if (cmd.is_pivot) {
     if (pivot_dir_ == 0) {
@@ -486,29 +503,21 @@ bool ConeDriver::updateTrackState(
     }
   }
 
-  // Never declare "exited cone road" mid-track while >= 2 strict cones are still visible ahead.
-  if (has_true_cone_road || live_strict_cone_count >= 2) {
-    no_road_timer_active_ = false;
+  // Even if narrow obstacles/walls remain ahead, if no true cone road exists continuously
+  // for finish_extended_no_road_sec_ (2.0s) while driving straight (not actively turning a bend), stop cleanly.
+  if (has_true_cone_road || std::fabs(current_angular_cmd_) > 0.35) {
+    extended_no_road_timer_active_ = false;
   } else {
-    if (!no_road_timer_active_) {
-      no_road_timer_active_ = true;
-      no_road_start_time_ = now;
+    if (!extended_no_road_timer_active_) {
+      extended_no_road_timer_active_ = true;
+      extended_no_road_start_time_ = now;
     }
-    if ((now - no_road_start_time_).seconds() >= finish_no_road_sec_) {
-      if (exit_glide_sec_ <= 1e-3) {
-        finished_ = true;
-        RCLCPP_INFO(
-          this->get_logger(),
-          "Exited cone road (no cone road for %.2fs) -> Stopping immediately.",
-          finish_no_road_sec_);
-        return true;
-      }
-      exiting_track_ = true;
-      exit_start_time_ = now;
+    if ((now - extended_no_road_start_time_).seconds() >= finish_extended_no_road_sec_) {
+      finished_ = true;
       RCLCPP_INFO(
         this->get_logger(),
-        "Cone road ended (no cone road for %.2fs) -> Gliding straight %.2fs to exit cleanly.",
-        finish_no_road_sec_, exit_glide_sec_);
+        "Exited cone road (no road gate for %.2fs) -> Stopping immediately.",
+        finish_extended_no_road_sec_);
       return true;
     }
   }
@@ -547,8 +556,11 @@ std::vector<ConeDriver::ScanPoint> ConeDriver::extractFrontPoints(
 }
 
 std::vector<ConeDriver::ConeCluster> ConeDriver::clusterCones(
-  const std::vector<ScanPoint> & points) const
+  const std::vector<ScanPoint> & points,
+  std::vector<ScanPoint> & cone_points_out) const
 {
+  cone_points_out.clear();
+
   struct RawCluster
   {
     ScanPoint right_edge;
@@ -556,12 +568,15 @@ std::vector<ConeDriver::ConeCluster> ConeDriver::clusterCones(
     double sum_x{0.0};
     double sum_y{0.0};
     size_t count{0};
+    size_t start_idx{0};
+    size_t end_idx{0};
   };
 
   std::vector<RawCluster> raw_clusters;
-  for (const auto & pt : points) {
+  for (size_t idx = 0; idx < points.size(); ++idx) {
+    const auto & pt = points[idx];
     if (raw_clusters.empty()) {
-      raw_clusters.push_back(RawCluster{pt, pt, pt.x, pt.y, 1});
+      raw_clusters.push_back(RawCluster{pt, pt, pt.x, pt.y, 1, idx, idx});
       continue;
     }
     const auto & prev = raw_clusters.back().left_edge;
@@ -572,45 +587,34 @@ std::vector<ConeDriver::ConeCluster> ConeDriver::clusterCones(
       cur.sum_x += pt.x;
       cur.sum_y += pt.y;
       ++cur.count;
+      cur.end_idx = idx;
     } else {
-      raw_clusters.push_back(RawCluster{pt, pt, pt.x, pt.y, 1});
+      raw_clusters.push_back(RawCluster{pt, pt, pt.x, pt.y, 1, idx, idx});
     }
   }
 
-  std::vector<ConeCluster> all_valid;
+  // Strictly keep ONLY cone-sized clusters (count >= min_cluster_points_ && width <= max_cone_width_);
+  // never fall back to wide walls, desks, boxes, or single-point stray reflections.
   std::vector<ConeCluster> cone_sized;
   for (const auto & rc : raw_clusters) {
     const double cx = rc.sum_x / static_cast<double>(rc.count);
     const double cy = rc.sum_y / static_cast<double>(rc.count);
     const double width =
       std::hypot(rc.left_edge.x - rc.right_edge.x, rc.left_edge.y - rc.right_edge.y);
-    ConeCluster c{
-      rc.right_edge, rc.left_edge, cx, cy, std::atan2(cy, cx), std::hypot(cx, cy), width, rc.count};
-    if (c.count >= min_cluster_points_) {
-      all_valid.push_back(c);
-      if (c.width <= max_cone_width_) {
-        cone_sized.push_back(c);
+    if (rc.count >= min_cluster_points_ && width <= max_cone_width_) {
+      cone_sized.push_back(ConeCluster{
+        rc.right_edge, rc.left_edge, cx, cy, std::atan2(cy, cx), std::hypot(cx, cy), width,
+        rc.count});
+      for (size_t k = rc.start_idx; k <= rc.end_idx; ++k) {
+        cone_points_out.push_back(points[k]);
       }
     }
   }
 
-  auto & chosen = (cone_sized.size() >= 2) ? cone_sized : all_valid;
-  if (chosen.empty() && !raw_clusters.empty()) {
-    for (const auto & rc : raw_clusters) {
-      const double cx = rc.sum_x / static_cast<double>(rc.count);
-      const double cy = rc.sum_y / static_cast<double>(rc.count);
-      const double width =
-        std::hypot(rc.left_edge.x - rc.right_edge.x, rc.left_edge.y - rc.right_edge.y);
-      chosen.push_back(ConeCluster{
-        rc.right_edge, rc.left_edge, cx, cy, std::atan2(cy, cx), std::hypot(cx, cy), width,
-        rc.count});
-    }
-  }
-
   std::sort(
-    chosen.begin(), chosen.end(),
+    cone_sized.begin(), cone_sized.end(),
     [](const ConeCluster & a, const ConeCluster & b) {return a.center_angle < b.center_angle;});
-  return chosen;
+  return cone_sized;
 }
 
 double ConeDriver::computeFrontMinDistance(const std::vector<ScanPoint> & points) const
@@ -619,6 +623,24 @@ double ConeDriver::computeFrontMinDistance(const std::vector<ScanPoint> & points
   for (const auto & pt : points) {
     if (std::fabs(pt.angle) <= front_check_half_angle_ && pt.range < min_dist) {
       min_dist = pt.range;
+    }
+  }
+  return min_dist;
+}
+
+double ConeDriver::computeFrontConeDistance(const std::vector<ConeCluster> & cones) const
+{
+  double min_dist = std::numeric_limits<double>::infinity();
+  for (const auto & c : cones) {
+    if (c.cx <= 0.05) {
+      continue;
+    }
+    if (std::fabs(c.center_angle) <= front_check_half_angle_) {
+      min_dist = std::min(min_dist, c.center_range);
+    } else if (std::fabs(c.center_angle) <= 0.56 && std::fabs(c.cy) <= 0.21) {
+      // Catch outer-bend cones (40cm spacing -> |cy| <= 0.20m) using cones alone,
+      // while never false-triggering on straight-road side cones (|cy| ~ 0.295m).
+      min_dist = std::min(min_dist, c.cx);
     }
   }
   return min_dist;
@@ -648,36 +670,35 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
     }
   }
 
-  // Smooth differential-drive profile:
-  // 1) Straight (|goal| <= 10 deg & clear > 28cm): keep near-max linear speed (0.20..0.22 m/s).
-  // 2) Bend (|goal| > 10 deg or cone within 28cm): modulate speed down (0.09..0.15 m/s) and
-  //    turn decisively (tight ~15cm turning radius) so bends are never overshot.
+  // Fast differential-drive profile (TurtleBot3 Burger hardware max: 0.22 m/s, 2.84 rad/s):
+  // 1) Straight / gentle diagonal (|goal| <= 12.6 deg & min_cone_dist > 20cm): hold full 0.22 m/s.
+  // 2) Bend: keep brisk speed (0.12..0.20 m/s) with full 2.84 rad/s angular authority.
   const double goal_dist_sq = std::max(0.08, gx * gx + gy * gy);
-  const bool in_diagonal_band = (abs_goal <= 0.17 && min_cone_dist > 0.28);
+  const bool in_diagonal_band = (abs_goal <= 0.22 && min_cone_dist > 0.20);
 
   double auto_v_target = cruise_speed_;
   double auto_w_max = max_angular_speed_;
   if (in_diagonal_band) {
-    const double diag_ratio = abs_goal / 0.17;
-    auto_v_target = cruise_speed_ * (1.0 - 0.08 * diag_ratio);  // 0.20..0.22 m/s
-    auto_w_max = 0.40 + 0.55 * diag_ratio;                      // 0.40..0.95 rad/s (both wheels forward)
+    const double diag_ratio = abs_goal / 0.22;
+    auto_v_target = cruise_speed_ * (1.0 - 0.04 * diag_ratio);  // 0.21..0.22 m/s (full speed)
+    auto_w_max = 0.50 + 0.70 * diag_ratio;                      // 0.50..1.20 rad/s
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal * 1.4), 0.35, 0.72);
-    const double clear_v = std::clamp((min_cone_dist - 0.14) / 0.18, 0.45, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.35, 0.68);
+    const double angle_v = std::clamp(std::cos(abs_goal * 1.25), 0.42, 0.90);
+    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.55, 1.0);
+    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.42, 0.88);
     const double bend_urgency = std::max(
       std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
       std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
     auto_w_max = std::clamp(
-      1.30 + (max_angular_speed_ - 1.30) * bend_urgency, 1.30, max_angular_speed_);
+      1.60 + (max_angular_speed_ - 1.60) * bend_urgency, 1.60, max_angular_speed_);
   }
 
   const double v_candidates[] = {
     cruise_speed_,
-    cruise_speed_ * 0.85,
-    cruise_speed_ * 0.68,
-    cruise_speed_ * 0.50,
-    cruise_speed_ * 0.35
+    cruise_speed_ * 0.86,
+    cruise_speed_ * 0.72,
+    cruise_speed_ * 0.56,
+    cruise_speed_ * 0.42
   };
   constexpr int kNumW = 31;
   const bool straight_section = (abs_goal <= 0.14 && front_dist > front_slow_dist_);
@@ -687,11 +708,11 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
   DriveCommand best_cmd;
 
   for (double v : v_candidates) {
-    // On straight sections use gentle Pure-Pursuit; on bends (>10 deg) use responsive proportional
-    // turn rate (2.5 * target_angle) so the turning radius is ~15cm instead of overshooting at ~60cm.
+    // On straight sections use gentle Pure-Pursuit; on bends use responsive proportional
+    // turn rate (2.1 * target_angle) so the robot curves smoothly through the center without hugging the inner cone.
     const double w_ideal = in_diagonal_band ?
       std::clamp((2.0 * v * gy) / goal_dist_sq, -auto_w_max, auto_w_max) :
-      std::clamp(2.5 * gate.target_angle, -auto_w_max, auto_w_max);
+      std::clamp(2.1 * gate.target_angle, -auto_w_max, auto_w_max);
 
     for (int wi = 0; wi < kNumW; ++wi) {
       const double w =
@@ -790,11 +811,15 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
         std::fabs(w - w_ideal) / std::max(0.35, auto_w_max);
       const double straight_turn_penalty =
         straight_section ? (0.35 * w_ratio) : 0.0;
+      // Soft repulsion below 15.5cm body-to-cone-center so bends stay centered (~17.5cm)
+      // instead of cutting/hugging the inner corner cone.
+      const double close_cone_penalty = 6.5 * std::max(0.0, 0.155 - min_clear);
 
       const double score =
         weight_goal_ * progress -
         weight_heading_ * heading_err +
-        weight_clearance_ * capped_clear +
+        weight_clearance_ * capped_clear -
+        close_cone_penalty +
         weight_speed_ * speed_match -
         weight_smooth_ * smooth_cost -
         weight_curve_ * curve_err -
@@ -898,6 +923,16 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
           continue;
         }
 
+        // Never allow a 180-deg U-turn during continuous DWA_DRIVE turns:
+        // if already turned >= 100 deg (1.75 rad) in one direction, reject further sharp turns (>25 deg) in that same direction.
+        if (
+          std::fabs(turn_accum_rad_) >= 1.75 &&
+          steer_angle * turn_accum_rad_ > 0.0 &&
+          std::fabs(steer_angle) > 0.44)
+        {
+          continue;
+        }
+
         const double perp_width =
           std::fabs(-dx * std::sin(cart_mid_angle) + dy * std::cos(cart_mid_angle));
         const double facing_ratio = (euc_gap > 1e-6) ? (perp_width / euc_gap) : 0.0;
@@ -952,7 +987,7 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
   }
 
   // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
-  // wall (front < 0.62m) — NEVER pick a -58 deg side-wall gap when front is wide open (0.90m)!
+
   if (front_min_dist < 0.62) {
     if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
       return result;
@@ -1026,4 +1061,6 @@ void ConeDriver::publishCommand(double linear_x, double angular_z)
 }
 
 
+
 }  // namespace cone_drive
+

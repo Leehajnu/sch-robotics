@@ -64,8 +64,11 @@ private:
 
   std::vector<ScanPoint> extractFrontPoints(
     const sensor_msgs::msg::LaserScan::SharedPtr msg) const;
-  std::vector<ConeCluster> clusterCones(const std::vector<ScanPoint> & points) const;
+  std::vector<ConeCluster> clusterCones(
+    const std::vector<ScanPoint> & points,
+    std::vector<ScanPoint> & cone_points_out) const;
   double computeFrontMinDistance(const std::vector<ScanPoint> & points) const;
+  double computeFrontConeDistance(const std::vector<ConeCluster> & cones) const;
   GateResult findBestRoadGate(
     const std::vector<ConeCluster> & cones,
     double front_min_dist) const;
@@ -86,11 +89,13 @@ private:
   rclcpp::Time prev_scan_time_;
   rclcpp::Time zero_cone_start_time_;
   rclcpp::Time no_road_start_time_;
+  rclcpp::Time extended_no_road_start_time_;
   rclcpp::Time exit_start_time_;
   bool has_scan_{false};
   bool has_entered_track_{false};
   bool zero_cone_timer_active_{false};
   bool no_road_timer_active_{false};
+  bool extended_no_road_timer_active_{false};
   bool exiting_track_{false};
   bool finished_{false};
   bool has_filtered_target_{false};
@@ -104,20 +109,19 @@ private:
   double current_angular_cmd_{0.0};
   int pivot_dir_{0};
   double pivot_accum_rad_{0.0};
+  double turn_accum_rad_{0.0};
   size_t empty_scan_count_{0};
 
   // LiDAR front 180 deg & cone clustering parameters
   double fov_rad_{M_PI / 2.0};
   double max_range_{0.90};
   double cluster_dist_{0.08};
-  size_t min_cluster_points_{1};
-  double max_cone_width_{0.25};
+  size_t min_cluster_points_{2};
+  double max_cone_width_{0.18};
 
   // Real 50cm road measures 0.57-0.635m center-to-center; 40cm walls are 0.50-0.55m; diagonals are >=0.66m.
   double target_road_width_{0.595};
-  double road_min_width_{0.565};
-  double road_max_width_{0.635};
-  double fallback_min_width_{0.555};
+
   double fallback_max_width_{0.68};
   double min_passable_perp_{0.24};
   double min_gate_facing_ratio_{0.40};
@@ -130,7 +134,7 @@ private:
   // DWA autonomous trajectory rollout parameters
   double cruise_speed_{0.22};
   double max_linear_speed_{0.22};
-  double max_angular_speed_{2.50};
+  double max_angular_speed_{2.84};
   double max_angular_step_{0.65};
   double robot_half_length_{0.075};
   double robot_half_width_{0.075};
@@ -142,22 +146,23 @@ private:
   double sim_dt_{0.1};
   double weight_goal_{1.6};
   double weight_heading_{1.1};
-  double weight_clearance_{1.9};
+  double weight_clearance_{2.4};
   double weight_speed_{0.60};
   double weight_smooth_{0.85};
   double weight_curve_{0.55};
   double front_stop_dist_{0.24};
   double front_slow_dist_{0.42};
   double front_check_half_angle_{0.38};
-  double pivot_angular_speed_{1.60};
+  double pivot_angular_speed_{2.10};
   double target_alpha_{0.50};
   double fast_target_alpha_{0.85};
 
   // Safety & hardware direction parameters
   double scan_timeout_sec_{0.8};
   double strict_cone_width_{0.16};
-  double finish_zero_cone_sec_{0.45};
-  double finish_no_road_sec_{1.10};
+  double finish_zero_cone_sec_{0.25};
+  double finish_no_road_sec_{0.55};
+  double finish_extended_no_road_sec_{2.00};
   double exit_glide_sec_{0.0};
   double exit_glide_speed_{0.16};
   double exit_stop_obstacle_dist_{0.20};
