@@ -239,6 +239,17 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
     }
   }
 
+  if (dt > 1e-4 && dt < 0.6) {
+    if (std::fabs(current_angular_cmd_) > 0.35) {
+      if (turn_accum_rad_ * current_angular_cmd_ < 0.0) {
+        turn_accum_rad_ = 0.0;
+      }
+      turn_accum_rad_ += current_angular_cmd_ * dt;
+    } else {
+      turn_accum_rad_ *= std::max(0.0, 1.0 - 2.0 * dt);
+    }
+  }
+
   // Motion-compensated short-term cone persistence (0.45s) so 1-frame thin cone dropouts
   // never break road detection or cause sudden goal jumps, with 0 lag on new S-bend cones.
   if (dt > 1e-4) {
@@ -506,25 +517,7 @@ bool ConeDriver::updateTrackState(
   // Even if narrow obstacles/walls remain ahead, if no true cone road exists continuously
   // for finish_extended_no_road_sec_ (2.0s) while driving straight (not actively turning a bend), stop cleanly.
   if (has_true_cone_road || std::fabs(current_angular_cmd_) > 0.35) {
-    extended_no_road_timer_active_ = false;
-  } else {
-    if (!extended_no_road_timer_active_) {
-      extended_no_road_timer_active_ = true;
-      extended_no_road_start_time_ = now;
-    }
-    if ((now - extended_no_road_start_time_).seconds() >= finish_extended_no_road_sec_) {
-      finished_ = true;
-      RCLCPP_INFO(
-        this->get_logger(),
-        "Exited cone road (no road gate for %.2fs) -> Stopping immediately.",
-        finish_extended_no_road_sec_);
-      return true;
-    }
-  }
 
-  // Even if narrow obstacles/walls remain ahead (live_strict_cone_count >= 2), if no true cone road
-  // exists continuously for finish_extended_no_road_sec_ (2.2s), stop before reaching the wall.
-  if (has_true_cone_road) {
     extended_no_road_timer_active_ = false;
   } else {
     if (!extended_no_road_timer_active_) {
