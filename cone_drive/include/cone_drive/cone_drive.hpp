@@ -121,9 +121,7 @@ private:
 
   // Real 50cm road measures 0.57-0.635m center-to-center; 40cm walls are 0.50-0.55m; diagonals are >=0.66m.
   double target_road_width_{0.595};
-  double road_min_width_{0.555};
-  double road_max_width_{0.635};
-  double fallback_min_width_{0.545};
+
   double fallback_max_width_{0.68};
   double min_passable_perp_{0.24};
   double min_gate_facing_ratio_{0.40};

@@ -987,7 +987,7 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
   }
 
   // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
-  // cone (front < 0.62m) — keep min_perp=0.16, min_facing=0.25 so oblique behind-corner pairs don't loop into U-turns.
+
   if (front_min_dist < 0.62) {
     if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
       return result;
