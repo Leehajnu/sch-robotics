@@ -121,9 +121,7 @@ private:
 
   // Real 50cm road measures 0.57-0.635m center-to-center; 40cm walls are 0.50-0.55m; diagonals are >=0.66m.
   double target_road_width_{0.595};
-  double road_min_width_{0.555};
-  double road_max_width_{0.635};
-  double fallback_min_width_{0.545};
+
   double fallback_max_width_{0.68};
   double min_passable_perp_{0.24};
   double min_gate_facing_ratio_{0.40};
@@ -162,9 +160,7 @@ private:
   // Safety & hardware direction parameters
   double scan_timeout_sec_{0.8};
   double strict_cone_width_{0.16};
-  double finish_zero_cone_sec_{0.25};
-  double finish_no_road_sec_{0.55};
-  double finish_extended_no_road_sec_{2.00};
+
   double exit_glide_sec_{0.0};
   double exit_glide_speed_{0.16};
   double exit_stop_obstacle_dist_{0.20};

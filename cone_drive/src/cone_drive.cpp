@@ -228,6 +228,7 @@ void ConeDriver::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
   std::vector<ScanPoint> cone_points;
   const auto observed_cones = clusterCones(points, cone_points);
 
+
   if (dt > 1e-4 && dt < 0.6) {
     if (std::fabs(current_angular_cmd_) > 0.35) {
       if (turn_accum_rad_ * current_angular_cmd_ < 0.0) {
@@ -506,6 +507,7 @@ bool ConeDriver::updateTrackState(
   // Even if narrow obstacles/walls remain ahead, if no true cone road exists continuously
   // for finish_extended_no_road_sec_ (2.0s) while driving straight (not actively turning a bend), stop cleanly.
   if (has_true_cone_road || std::fabs(current_angular_cmd_) > 0.35) {
+
     extended_no_road_timer_active_ = false;
   } else {
     if (!extended_no_road_timer_active_) {
@@ -683,9 +685,7 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
     auto_v_target = cruise_speed_ * (1.0 - 0.04 * diag_ratio);  // 0.21..0.22 m/s (full speed)
     auto_w_max = 0.50 + 0.70 * diag_ratio;                      // 0.50..1.20 rad/s
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal * 1.25), 0.42, 0.90);
-    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.55, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.42, 0.88);
+
     const double bend_urgency = std::max(
       std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
       std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
@@ -695,10 +695,7 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
 
   const double v_candidates[] = {
     cruise_speed_,
-    cruise_speed_ * 0.86,
-    cruise_speed_ * 0.72,
-    cruise_speed_ * 0.56,
-    cruise_speed_ * 0.42
+
   };
   constexpr int kNumW = 31;
   const bool straight_section = (abs_goal <= 0.14 && front_dist > front_slow_dist_);
@@ -987,7 +984,7 @@ ConeDriver::GateResult ConeDriver::findBestRoadGate(
   }
 
   // Pass 2 (Real bend): ONLY unlock steep side gates (>31.5 deg) when approaching an outer bend
-  // cone (front < 0.62m) — keep min_perp=0.16, min_facing=0.25 so oblique behind-corner pairs don't loop into U-turns.
+
   if (front_min_dist < 0.62) {
     if (search_tier(road_min_width_, road_max_width_, min_passable_perp_, min_gate_facing_ratio_, true, result)) {
       return result;
