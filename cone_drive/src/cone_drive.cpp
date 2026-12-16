@@ -522,6 +522,25 @@ bool ConeDriver::updateTrackState(
     }
   }
 
+  // Even if narrow obstacles/walls remain ahead (live_strict_cone_count >= 2), if no true cone road
+  // exists continuously for finish_extended_no_road_sec_ (2.2s), stop before reaching the wall.
+  if (has_true_cone_road) {
+    extended_no_road_timer_active_ = false;
+  } else {
+    if (!extended_no_road_timer_active_) {
+      extended_no_road_timer_active_ = true;
+      extended_no_road_start_time_ = now;
+    }
+    if ((now - extended_no_road_start_time_).seconds() >= finish_extended_no_road_sec_) {
+      finished_ = true;
+      RCLCPP_INFO(
+        this->get_logger(),
+        "Exited cone road (no road gate for %.2fs) -> Stopping immediately.",
+        finish_extended_no_road_sec_);
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -683,9 +702,7 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
     auto_v_target = cruise_speed_ * (1.0 - 0.04 * diag_ratio);  // 0.21..0.22 m/s (full speed)
     auto_w_max = 0.50 + 0.70 * diag_ratio;                      // 0.50..1.20 rad/s
   } else {
-    const double angle_v = std::clamp(std::cos(abs_goal * 1.25), 0.42, 0.90);
-    const double clear_v = std::clamp((min_cone_dist - 0.12) / 0.14, 0.55, 1.0);
-    auto_v_target = cruise_speed_ * std::clamp(angle_v * clear_v, 0.42, 0.88);
+
     const double bend_urgency = std::max(
       std::clamp((abs_goal - 0.15) / 0.45, 0.0, 1.0),
       std::clamp((0.35 - min_cone_dist) / 0.15, 0.0, 1.0));
@@ -695,10 +712,7 @@ ConeDriver::DriveCommand ConeDriver::selectSafeTrajectory(
 
   const double v_candidates[] = {
     cruise_speed_,
-    cruise_speed_ * 0.86,
-    cruise_speed_ * 0.72,
-    cruise_speed_ * 0.56,
-    cruise_speed_ * 0.42
+
   };
   constexpr int kNumW = 31;
   const bool straight_section = (abs_goal <= 0.14 && front_dist > front_slow_dist_);
